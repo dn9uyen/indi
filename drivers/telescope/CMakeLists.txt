@@ -72,6 +72,9 @@ add_executable(indi_lx200generic
     lx200ss2000pc.cpp
     lx200_OnStep.cpp
     lx200_OnStep_OpenAstroExplorer.cpp
+    lx200_OnStep_OpenAstroExplorer_protocol.cpp
+    lx200_OnStep_OpenAstroExplorer_diagnostics.cpp
+    lx200_OnStep_OpenAstroExplorer_polar.cpp
     lx200_OpenAstroTech.cpp
     lx200_pegasus_nyx101.cpp
     lx200_10micron.cpp

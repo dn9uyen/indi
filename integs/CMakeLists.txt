@@ -42,3 +42,13 @@ gtest_discover_tests(TestIndiClient PROPERTIES TIMEOUT 5)
 set_property(DIRECTORY APPEND PROPERTY
     TEST_INCLUDE_FILES ${CMAKE_CURRENT_LIST_DIR}/customTestProps.cmake
 )
+
+if(UNIX AND TARGET indi_lx200generic)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME OpenAstroExplorer
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_openastroexplorer.py
+                    $<TARGET_FILE:indi_lx200generic>)
+        set_tests_properties(OpenAstroExplorer PROPERTIES TIMEOUT 90)
+    endif()
+endif()

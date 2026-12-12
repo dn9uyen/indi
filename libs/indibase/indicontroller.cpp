@@ -286,7 +286,9 @@ bool Controller::ISSnoopDevice(XMLEle *root)
 bool Controller::saveConfigItems(FILE *fp)
 {
     IUSaveConfigSwitch(fp, &UseJoystickSP);
-    IUSaveConfigText(fp, &JoystickSettingTP);
+    // Serial connections can save the configuration before the first mapController() call.
+    if (JoystickSettingTP.ntp > 0)
+        IUSaveConfigText(fp, &JoystickSettingTP);
     IUSaveConfigText(fp, &JoystickDeviceTP);
 
     return true;
