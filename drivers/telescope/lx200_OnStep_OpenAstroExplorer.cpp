@@ -28,7 +28,7 @@ bool validNumber(const INDI::WidgetNumber &element, double value)
 
 LX200_OnStep_OpenAstroExplorer::LX200_OnStep_OpenAstroExplorer() : WI(this)
 {
-    setVersion(2, 1);
+    setVersion(2, 2);
     setLX200Capability(0);
     SetTelescopeCapability(TELESCOPE_CAN_GOTO | TELESCOPE_CAN_SYNC | TELESCOPE_CAN_ABORT | TELESCOPE_CAN_PARK |
                            TELESCOPE_CAN_HOME_GO | TELESCOPE_CAN_HOME_SET | TELESCOPE_HAS_TIME | TELESCOPE_HAS_LOCATION |
@@ -74,6 +74,7 @@ bool LX200_OnStep_OpenAstroExplorer::initProperties()
     ParkOptionSP.resize(1);
     initMountControls();
     initDiagnostics();
+    initHostClock();
     initPolarControls();
     return true;
 }
@@ -86,6 +87,7 @@ bool LX200_OnStep_OpenAstroExplorer::updateProperties()
         return false;
     if (isConnected())
         resetDiagnostics();
+    resetHostClock();
     updateMountControls();
     updatePolarControls();
     if (isConnected())
@@ -162,6 +164,9 @@ bool LX200_OnStep_OpenAstroExplorer::saveConfigItems(FILE *fp)
         return false;
     stepSize.save(fp);
     reverse.save(fp);
+    clockMode.save(fp);
+    clockThreshold.save(fp);
+    clockCameras.save(fp);
     for (const auto &axis : polar)
         axis.offset.save(fp);
     return true;
@@ -569,6 +574,7 @@ void LX200_OnStep_OpenAstroExplorer::updateMountControls()
 {
     INDI::Property properties[] = {firmware, status, sites, siteName, ParkOptionSP, guideRate, backlash, elevationLimits,
         health, mountSettings, lastRejection, refreshDiagnostics, motorLights, motorStatus,
+        clockMode, clockThreshold, clockCameras, clockSync, clockOffset, clockStatus,
         meridianLimits, autoFlip, flipMode, flipResume, preferredPier, flipStatus, compensation, trackAxes, refraction, frequency, alignStars,
         alignAction, alignWrite, alignRefine, alignStatus, alignError};
     for (auto &property : properties)
@@ -643,11 +649,19 @@ bool LX200_OnStep_OpenAstroExplorer::ISNewText(const char *dev, const char *name
 {
     if (!dev || strcmp(dev, getDeviceName()))
         return false;
-    if (TimeTP.isNameMatch(name) && (IUFindIndex("UTC", names, n) < 0 || IUFindIndex("OFFSET", names, n) < 0))
+    if (TimeTP.isNameMatch(name))
+        return receiveTime(dev, name, texts, names, n);
+    if (isConnected() && clockCameras.isNameMatch(name))
     {
-        TimeTP.setState(IPS_ALERT);
-        TimeTP.apply();
-        return false;
+        const bool ok = clockCameras.update(texts, names, n);
+        if (ok)
+        {
+            monitorCameras();
+            saveConfig(true, name);
+        }
+        clockCameras.setState(ok ? IPS_OK : IPS_ALERT);
+        clockCameras.apply();
+        return ok;
     }
     if (isConnected() && siteName.isNameMatch(name))
     {
@@ -699,7 +713,8 @@ bool LX200_OnStep_OpenAstroExplorer::ISNewNumber(const char *dev, const char *na
     }
     if (isConnected())
     {
-        for (auto property : {std::addressof(stepSize), std::addressof(polar[0].offset), std::addressof(polar[1].offset)})
+        for (auto property : {std::addressof(stepSize), std::addressof(clockThreshold),
+                              std::addressof(polar[0].offset), std::addressof(polar[1].offset)})
         {
             if (!property->isNameMatch(name))
                 continue;
@@ -709,7 +724,7 @@ bool LX200_OnStep_OpenAstroExplorer::ISNewNumber(const char *dev, const char *na
                 (*property)[0].setValue(values[0]);
             property->setState(ok ? IPS_OK : IPS_ALERT);
             property->apply();
-            if (ok && stepSize.isNameMatch(name))
+            if (ok && (stepSize.isNameMatch(name) || clockThreshold.isNameMatch(name)))
                 saveConfig(true, name);
             return ok;
         }
@@ -784,6 +799,15 @@ bool LX200_OnStep_OpenAstroExplorer::ISNewSwitch(const char *dev, const char *na
             return ok;
         };
 
+        if (clockMode.isNameMatch(name))
+        {
+            const bool ok = select(clockMode, [](int) { return true; });
+            if (ok)
+                saveConfig(true, name);
+            return ok;
+        }
+        if (clockSync.isNameMatch(name))
+            return select(clockSync, [&](int) { return syncHostClock(true); });
         if (sites.isNameMatch(name))
             return select(sites, [&](int i)
             {

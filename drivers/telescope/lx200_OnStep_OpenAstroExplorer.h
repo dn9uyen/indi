@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 
 class LX200_OnStep_OpenAstroExplorer final : public LX200Generic, public INDI::WeatherInterface
@@ -30,6 +31,7 @@ class LX200_OnStep_OpenAstroExplorer final : public LX200Generic, public INDI::W
         bool ISNewNumber(const char *dev, const char *name, double values[], char *names[], int n) override;
         bool ISNewSwitch(const char *dev, const char *name, ISState *states, char *names[], int n) override;
         bool ISNewText(const char *dev, const char *name, char *texts[], char *names[], int n) override;
+        bool ISSnoopDevice(XMLEle *root) override;
 
     private:
         using Clock = std::chrono::steady_clock;
@@ -147,6 +149,23 @@ class LX200_OnStep_OpenAstroExplorer final : public LX200Generic, public INDI::W
         bool pausedAtHome {false};
         bool hasNewStatus {false};
         double stepsPerDegree {0};
+
+        void initHostClock();
+        void resetHostClock();
+        void monitorCameras();
+        bool receiveTime(const char *dev, const char *name, char *texts[], char *names[], int n);
+        bool syncHostClock(bool manual);
+        bool clockResult(IPState state, const std::string &message);
+        INDI::PropertySwitch clockMode {3};
+        INDI::PropertySwitch clockSync {1};
+        INDI::PropertyNumber clockThreshold {1};
+        INDI::PropertyNumber clockOffset {1};
+        INDI::PropertyText clockStatus {3};
+        INDI::PropertyText clockCameras {2};
+        std::set<std::pair<std::string, std::string>> busyExposures;
+        std::optional<std::chrono::system_clock::time_point> clientUTC;
+        Clock::time_point receivedAt {};
+        bool clockChecked {false};
 
         // F1 and F2 are polar adjusters on this tracker. They must never be
         // offered to autofocus clients as optical focusers.

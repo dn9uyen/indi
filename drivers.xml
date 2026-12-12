@@ -41,7 +41,7 @@
         </device>
         <device label="LX200 OnStep OpenAstroExplorer" manufacturer="OpenAstroTech">
             <driver name="LX200 OnStep OpenAstroExplorer">indi_lx200_OnStep_OpenAstroExplorer</driver>
-            <version>2.1</version>
+            <version>2.2</version>
         </device>
         <device label="WARPDRIVE" manufacturer="WarpAstron">
             <driver name="LX200 OnStep">indi_lx200_OnStep</driver>

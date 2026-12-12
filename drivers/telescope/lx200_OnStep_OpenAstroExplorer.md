@@ -1,7 +1,7 @@
 # LX200 OnStep OpenAstroExplorer
 
 Select **LX200 OnStep OpenAstroExplorer** in the Ekos equipment profile.
-Version 2.1 keeps the existing executable name
+Version 2.2 keeps the existing executable name
 `indi_lx200_OnStep_OpenAstroExplorer`. It targets the OpenAstroExplorer
 OnStepX German equatorial mount with F1 driving polar altitude, F2 driving
 polar azimuth, and a BME280. These motors are reserved for polar adjustment
@@ -16,6 +16,40 @@ OnStepX 10.29g aborts an active GoTo and turns off tracking if the clock
 correction exceeds 60 seconds. Wait for the time and location update before
 starting. A `v` in the controller status means visit home during a flip.
 Only `w` indicates a pause waiting for the operator.
+
+## Linux clock on the tracker
+
+Set KStars to real time and select **KStars updates all devices** in the
+INDI time and location settings. Connect the mount, then open **Mount Health**.
+When OnStepX accepts a direct `TIME_UTC` update, the driver compares the
+client's UTC with the clock on the machine running the driver. The time zone
+offset applies only to OnStepX. A positive difference means Linux is behind.
+Coordinate Sync, a change of location and controller readback do not set Linux time.
+
+* **Once per connection** checks until the clock is within tolerance or a
+  correction succeeds. **Every update** checks each accepted client time.
+  **Off** disables both automatic and manual writes. These choices, the
+  tolerance (default 2 seconds) and the camera names persist across restarts.
+* For a difference over one hour, verify **Client UTC** and press **Sync now**
+  within two minutes. The driver adds elapsed time since receipt. After two
+  minutes send a new time from KStars. Differences over 366 days are rejected.
+  **Measured difference** shows the value before the last decision. **Last
+  sync UTC** shows the last successful Linux clock write this connection.
+* The driver skips writes in INDI simulation, while the kernel reports
+  synchronized time, during slews, parking, homing, guide pulses and polar
+  motion, and when a monitored exposure or video stream reports Busy.
+  **Watch exposures** must match the exact INDI device names. The defaults
+  are `GPhoto CCD` and `V4L2 CCD`. Unreported exposures and cameras outside
+  this INDI server cannot be detected. Sync before starting capture.
+* A blocked write is never queued. Retry when idle. **Sync now** rechecks
+  the same limits and can retry after the once-per-connection check.
+  The Linux result is independent of the mount's `TIME_UTC` result.
+
+Linux requires `CAP_SYS_TIME` to change the clock. The installer grants no
+capabilities and leaves time services running. Use a trusted INDI network.
+The driver cannot distinguish KStars from other clients or detect simulated
+planetarium time in a valid UTC message. Select **Off** before experimenting
+with other dates. Changing Linux time affects every process on that machine.
 
 ## Mount Health and Motor Diagnostics
 
@@ -160,6 +194,31 @@ the current position, rounded to whole motor steps and checked against the
 reported limits. A missing or invalid calibration disables that axis until
 reconnect.
 
+## Building the tracker driver on Linux
+
+Run the script as the checkout owner from the INDI source directory. These
+commands build only, build and test, or build, test and install, respectively.
+
+```sh
+./scripts/build-openastroexplorer.sh
+./scripts/build-openastroexplorer.sh --test
+./scripts/build-openastroexplorer.sh --install
+```
+
+The script uses one compile job by default. It reuses a matching Ninja
+`build` tree or uses `build-oae`. Use `--build-dir DIR` to select another
+tree and `--jobs N` to adjust parallelism. The target is `indi_lx200generic`
+because INDI builds the LX200 family together. The staged driver and its
+matching INDI libraries are under `openastroexplorer/` in the build tree.
+
+With `--install`, the script copies a private release into
+`/usr/local/lib/indi-openastroexplorer/`, verifies library resolution,
+then replaces only the `/usr/local/bin/indi_lx200_OnStep_OpenAstroExplorer`
+symlink. It prints the previous target for rollback, keeps old releases,
+and leaves the global INDI libraries, camera drivers, driver registry and
+running server untouched. Restart the driver when idle to pick up the change.
+Use `--install --prefix DIR` for a writable test prefix without sudo.
+
 ## Testing without hardware
 
 From the INDI source directory, with the build dependencies and GoogleTest
@@ -171,7 +230,9 @@ cmake --build build --target indi_lx200generic
 ctest --test-dir build -R '^OpenAstroExplorer$' --output-on-failure
 ```
 
-The test can also run directly with Python 3 on a Unix host.
+The test can also run directly with Python 3 on a Unix host. On Linux it
+uses `cc` to compile a temporary library that intercepts the clock calls.
+The test checks that the library loaded before sending any client times.
 
 ```sh
 python3 integs/test_openastroexplorer.py build/drivers/telescope/indi_lx200generic -v

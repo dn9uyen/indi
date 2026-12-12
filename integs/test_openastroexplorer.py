@@ -2,11 +2,14 @@
 """Run with python3 test_openastroexplorer.py /path/to/indi_lx200generic.
 
 The real driver talks to an OnStepX serial peer over a pseudo-terminal.
+Linux tests compile a small clock interposer with cc before starting the driver.
 No telescope, indiserver, saved INDI configuration or third-party modules required.
 """
 
 import fcntl
+from datetime import datetime, timezone
 import os
+from pathlib import Path
 import queue
 import re
 import select
@@ -22,6 +25,9 @@ import xml.etree.ElementTree as ET
 DEVICE = "LX200 OnStep OpenAstroExplorer"
 DRIVER = "indi_lx200_OnStep_OpenAstroExplorer"
 BINARY = sys.argv.pop(1) if __name__ == "__main__" else DRIVER
+LINUX = sys.platform.startswith("linux")
+CLIENT_UTC = "2026-12-31T22:30:15"
+CLIENT_EPOCH = int(datetime.fromisoformat(CLIENT_UTC).replace(tzinfo=timezone.utc).timestamp())
 
 
 class OnStepX:
@@ -156,6 +162,15 @@ class OnStepX:
 
 
 class DriverTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if LINUX:
+            folder = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(folder.cleanup)
+            cls.interposer = os.path.join(folder.name, "clock.so")
+            subprocess.run(["cc", "-shared", "-fPIC", "-o", cls.interposer,
+                            Path(__file__).with_name("oae_test_clock.c")], check=True)
+
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.addCleanup(self.home.cleanup)
@@ -172,14 +187,25 @@ class DriverTest(unittest.TestCase):
         self.messages = []
         self.properties = {}
         self.finished = threading.Event()
+        env = dict(os.environ, HOME=self.home.name, INDICONFIG=self.config)
+        if LINUX:
+            self.writes = Path(self.home.name, "writes")
+            self.writes.unlink(missing_ok=True)
+            self.fake_time = Path(self.home.name, "time")
+            self.host_clock()
+            env.update(LD_PRELOAD=self.interposer, OAE_TEST_TIME=str(self.fake_time),
+                       OAE_TEST_WRITES=str(self.writes))
         self.process = subprocess.Popen([DRIVER], executable=BINARY, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        env=dict(os.environ, HOME=self.home.name, INDICONFIG=self.config))
+                                        env=env)
         self.threads = [threading.Thread(target=task, daemon=True) for task in (self.serial, self.output)]
         for thread in self.threads:
             thread.start()
         self.write('<getProperties version="1.7"/>')
         self.wait("DEVICE_PORT_SCAN")
+        if LINUX and not self.writes.exists():
+            self.shutdown()
+            self.fail("Clock interposer did not load, refusing to send TIME_UTC")
         self.switch("DEVICE_AUTO_SEARCH", INDI_DISABLED="On")
         self.send("Text", "DEVICE_PORT", PORT=os.ttyname(self.slave))
 
@@ -209,10 +235,17 @@ class DriverTest(unittest.TestCase):
     def output(self):
         stream = ET.XMLPullParser(events=["end"])
         stream.feed("<indi>")
+        pending = bytearray()
         for line in self.process.stdout:
             if line.startswith(b"<?xml"):
                 continue
-            stream.feed(line)
+            # Debian 12 Python lacks XMLPullParser.flush(). Feed complete tags
+            # so Expat does not wait for more output after the last vector.
+            pending.extend(line)
+            if not line.rstrip().endswith(b">"):
+                continue
+            stream.feed(bytes(pending))
+            pending.clear()
             if hasattr(stream, "flush"):
                 stream.flush()  # Expat may otherwise defer delivery of the last frame.
             for _, node in stream.read_events():
@@ -602,6 +635,136 @@ class DriverTest(unittest.TestCase):
         self.wait("EQUATORIAL_EOD_COORD", "Alert")
         self.assertTrue(any("Sync pole limit" in m for m in self.messages), self.messages[-5:])
 
+    def host_clock(self, delta=40, synced=False, denied=False):
+        self.fake_time.write_text(f"{CLIENT_EPOCH - delta} {int(synced)} {int(denied)}")
+
+    def client_time(self, utc=CLIENT_UTC, offset="5.75", mount="Ok", host="Ok"):
+        self.send("Text", "TIME_UTC", UTC=utc, OFFSET=offset)
+        self.wait("TIME_UTC", mount)
+        return self.wait("OAE_CLOCK_STATUS", host)["RESULT"]
+
+    @unittest.skipUnless(LINUX, "Linux clock")
+    def test_clock_once_and_reconnect(self):
+        self.connect()
+        self.assertEqual(self.properties["OAE_CLOCK_MODE"]["ONCE"], "On")
+        self.assertEqual(float(self.properties["OAE_CLOCK_THRESHOLD"]["SECONDS"]), 2)
+        self.assertEqual(self.writes.read_text(), "")
+        self.assertEqual(self.client_time(utc=CLIENT_UTC + ".125Z"), "Synchronized")
+        self.assertAlmostEqual(float(self.writes.read_text()), CLIENT_EPOCH + .125, delta=1)
+        self.assertAlmostEqual(float(self.properties["OAE_CLOCK_OFFSET"]["SECONDS"]), 40.125, delta=1)
+        self.assertTrue(self.properties["OAE_CLOCK_STATUS"]["LAST_SYNC"].endswith("Z"))
+        self.assertIn("Already checked", self.client_time())
+        self.assertEqual(len(self.writes.read_text().splitlines()), 1)
+        self.switch("CONNECTION", DISCONNECT="On")
+        self.wait("CONNECTION", "Idle")
+        self.connect()
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Alert")
+        self.assertIn("fresh", self.properties["OAE_CLOCK_STATUS"]["RESULT"])
+        self.host_clock(delta=-180)
+        self.assertEqual(self.client_time(), "Synchronized")
+        self.assertEqual(len(self.writes.read_text().splitlines()), 2)
+
+    @unittest.skipUnless(LINUX, "Linux clock")
+    def test_clock_safeguards(self):
+        self.connect()
+        self.host_clock(synced=True)
+        self.assertIn("already synchronized", self.client_time())
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Ok")
+        self.host_clock(denied=True)
+        self.assertIn("CAP_SYS_TIME", self.client_time(host="Alert"))
+        self.host_clock(delta=1)
+        self.assertEqual(self.client_time(), "Within tolerance")
+        self.host_clock()
+        self.assertIn("Already checked", self.client_time())
+        self.switch("OAE_CLOCK_MODE", ALWAYS="On")
+        self.wait("OAE_CLOCK_MODE", "Ok")
+        self.host_clock(delta=400 * 86400)
+        self.assertIn("one year", self.client_time(host="Alert"))
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Alert")
+        self.host_clock(delta=150 * 86400)
+        self.assertIn("Sync now", self.client_time(host="Alert"))
+        self.assertEqual(self.writes.read_text(), "")
+        time.sleep(.25)
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Ok")
+        self.assertGreaterEqual(float(self.writes.read_text()), CLIENT_EPOCH + .25)
+        self.host_clock()
+        self.assertEqual(self.client_time(), "Synchronized")
+        self.assertEqual(len(self.writes.read_text().splitlines()), 2)
+
+    @unittest.skipUnless(LINUX, "Linux clock")
+    def test_clock_busy_and_invalid_time(self):
+        self.connect()
+        self.write('<setNumberVector device="GPhoto CCD" name="CCD_EXPOSURE" state="Busy"/>')
+        self.assertIn("busy", self.client_time(host="Alert"))
+        self.send("Text", "OAE_CLOCK_CAMERAS", GUIDE="Guide")
+        self.wait("OAE_CLOCK_CAMERAS", "Ok")
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Alert")
+        self.write('<setSwitchVector device="Guide" name="CCD_VIDEO_STREAM" state="Busy"/>')
+        self.write('<setNumberVector device="GPhoto CCD" name="CCD_EXPOSURE" state="Ok"/>')
+        self.assertIn("busy", self.client_time(host="Alert"))
+        self.write('<setSwitchVector device="Guide" name="CCD_VIDEO_STREAM" state="Idle"/>')
+        self.switch("TELESCOPE_MOTION_WE", MOTION_WEST="On")
+        self.wait("TELESCOPE_MOTION_WE", "Busy")
+        self.assertIn("busy", self.client_time(host="Alert"))
+        self.switch("TELESCOPE_MOTION_WE", MOTION_WEST="Off")
+        self.wait("TELESCOPE_MOTION_WE", "Idle")
+        for utc, offset in [("2026-02-29T13:40:16", "0"), (CLIENT_UTC + "+03:00", "0"),
+                            (CLIENT_UTC, "NaN"), (CLIENT_UTC, "5:30")]:
+            self.assertIn("Invalid", self.client_time(utc, offset, "Alert", "Alert"))
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Alert")
+        self.mount.overrides[":SG-05:45#"] = "0"
+        self.assertIn("rejected", self.client_time(mount="Alert", host="Alert"))
+        self.assertEqual(self.writes.read_text(), "")
+        self.mount.overrides.clear()
+        self.assertEqual(self.client_time(), "Synchronized")
+
+    @unittest.skipUnless(LINUX, "Linux clock")
+    def test_clock_source_and_threshold(self):
+        self.connect()
+        self.send("Number", "OAE_CLOCK_THRESHOLD", SECONDS=60)
+        self.wait("OAE_CLOCK_THRESHOLD", "Ok")
+        self.send("Number", "OAE_CLOCK_THRESHOLD", SECONDS=-1)
+        self.wait("OAE_CLOCK_THRESHOLD", "Alert")
+        self.assertEqual(float(self.properties["OAE_CLOCK_THRESHOLD"]["SECONDS"]), 60)
+        self.refresh()
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Alert")
+        self.assertIn("fresh", self.properties["OAE_CLOCK_STATUS"]["RESULT"])
+        self.assertEqual(self.client_time(), "Within tolerance")
+        self.send("Text", "TIME_UTC", UTC=CLIENT_UTC)
+        self.wait("TIME_UTC", "Alert")
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Alert")
+        self.assertEqual(self.writes.read_text(), "")
+
+    @unittest.skipUnless(LINUX, "Linux clock")
+    def test_clock_preferences(self):
+        self.connect()
+        self.switch("OAE_CLOCK_MODE", OFF="On")
+        self.wait("OAE_CLOCK_MODE", "Ok")
+        self.send("Number", "OAE_CLOCK_THRESHOLD", SECONDS=12)
+        self.wait("OAE_CLOCK_THRESHOLD", "Ok")
+        self.send("Text", "OAE_CLOCK_CAMERAS", MAIN="Primary")
+        self.wait("OAE_CLOCK_CAMERAS", "Ok")
+        self.switch("CONNECTION", DISCONNECT="On")
+        self.wait("CONNECTION", "Idle")
+        self.shutdown()
+        self.start_driver()
+        self.connect()
+        self.assertEqual(self.properties["OAE_CLOCK_MODE"]["OFF"], "On")
+        self.assertEqual(float(self.properties["OAE_CLOCK_THRESHOLD"]["SECONDS"]), 12)
+        self.assertEqual(self.properties["OAE_CLOCK_CAMERAS"]["MAIN"], "Primary")
+        self.assertEqual(self.client_time(host="Idle"), "Disabled")
+        self.switch("OAE_CLOCK_SYNC", SYNC="On")
+        self.wait("OAE_CLOCK_SYNC", "Alert")
+        self.assertEqual(self.writes.read_text(), "")
+
     def test_site_and_time(self):
         self.connect()
         self.switch("Sites", **{"Site 2": "On"})
@@ -689,6 +852,9 @@ class DriverTest(unittest.TestCase):
 
     def test_simulation(self):
         self.connect(simulated=True)
+        if LINUX:
+            self.assertEqual(self.client_time(host="Idle"), "Simulation")
+            self.assertEqual(self.writes.read_text(), "")
         self.track()
         self.switch("TELESCOPE_MOTION_WE", MOTION_WEST="On")
         self.wait("TELESCOPE_MOTION_WE", "Busy")

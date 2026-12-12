@@ -72,6 +72,7 @@ add_executable(indi_lx200generic
     lx200ss2000pc.cpp
     lx200_OnStep.cpp
     lx200_OnStep_OpenAstroExplorer.cpp
+    lx200_OnStep_OpenAstroExplorer_clock.cpp
     lx200_OnStep_OpenAstroExplorer_protocol.cpp
     lx200_OnStep_OpenAstroExplorer_diagnostics.cpp
     lx200_OnStep_OpenAstroExplorer_polar.cpp
@@ -89,6 +90,16 @@ ELSE()
 ENDIF()
 
 target_link_libraries(indi_lx200generic indidriver)
+
+# scripts/build-openastroexplorer.sh stages only this component. Keep the
+# matching INDI libraries beside the executable, outside the system linker path.
+option(INDI_OAE_BUNDLE "Stage a private OpenAstroExplorer Linux driver" OFF)
+if(INDI_OAE_BUNDLE)
+    set(oae_targets indi_lx200generic indidriver AlignmentDriver indiclient)
+    set_target_properties(${oae_targets} PROPERTIES INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
+    install(TARGETS ${oae_targets} COMPONENT OpenAstroExplorer EXCLUDE_FROM_ALL
+            RUNTIME DESTINATION . LIBRARY DESTINATION . NAMELINK_SKIP)
+endif()
 
 install(TARGETS indi_lx200generic RUNTIME DESTINATION bin)
 
